@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YT 闹钟</string>
+
+    <string name="hint_top">填频道主页链接、@handle 或 UC 开头的频道 ID，点「解析频道」拿到频道 ID，再设定时间。\n\n本机不需要 YouTube App，也不需要 Google 服务——视频在应用内部的播放器里直接播。</string>
+    <string name="hint_channel">例如 https://www.youtube.com/@RhinoFinance</string>
+    <string name="default_channel">@RhinoFinance</string>
+
+    <string name="btn_resolve">解析频道</string>
+    <string name="btn_save">保存并设定每日闹钟</string>
+    <string name="btn_test">立即测试（现在就走一遍完整流程）</string>
+    <string name="btn_battery">关闭电池优化（华为必做）</string>
+
+    <string name="label_time">闹钟时间</string>
+    <string name="label_enable">启用每日闹钟</string>
+
+    <string name="status_idle">未设定</string>
+    <string name="status_resolving">正在解析频道…</string>
+    <string name="status_resolve_ok">频道 ID：%1$s</string>
+    <string name="status_resolve_fail">解析失败：请检查网络（需 Clash 已连接），或直接粘贴 UC 开头的频道 ID</string>
+    <string name="status_saved">已设定：每天 %1$s\n频道：%2$s\n下次触发：%3$s</string>
+    <string name="status_no_channel">请先解析频道</string>
+
+    <string name="btn_stop">停止</string>
+    <string name="btn_volume">音量最大</string>
+</resources>
