@@ -97,13 +97,13 @@ public class MainActivity extends Activity {
 
     private void testNow() {
         persist();
-        Intent svc = new Intent(this, WakeService.class);
+        Intent svc = new Intent(this, WakeService.class).putExtra("force", true);
         if (Build.VERSION.SDK_INT >= 26) {
             startForegroundService(svc);
         } else {
             startService(svc);
         }
-        Toast.makeText(this, "开始测试：等网络→取最新视频→自动播放，约 10–30 秒", Toast.LENGTH_LONG).show();
+        Toast.makeText(this, "开始测试（跳过 12 小时限制）：等网络→取最新视频→自动播放", Toast.LENGTH_LONG).show();
     }
 
     private void openBatterySettings() {

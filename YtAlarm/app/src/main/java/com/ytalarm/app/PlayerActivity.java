@@ -43,6 +43,9 @@ public class PlayerActivity extends Activity {
 
     private static final String REFERER = "https://com.ytalarm.app/";
 
+    /** 播放倍速。想改回 1 倍就把它改成 1。 */
+    private static final float PLAYBACK_RATE = 1.25f;
+
     private WebView web;
     private TextView tvInfo;
     private Ringtone fallback;
@@ -53,13 +56,10 @@ public class PlayerActivity extends Activity {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
-    /** 每 1.5 秒探一次 <video>：顺便强制取消静音、把音量拉满、卡住就点播放。 */
+    /** 每 1.5 秒探一次 <video>：维持 1.25 倍速、取消静音、点掉可跳过的广告、卡住就点播放。 */
     private final Runnable poller = new Runnable() {
         @Override
         public void run() {
-            if (playing) {
-                return;
-            }
             probe();
             handler.postDelayed(this, POLL_MS);
         }
@@ -121,7 +121,7 @@ public class PlayerActivity extends Activity {
         setupWebView();
 
         if (videoId.isEmpty()) {
-            tvInfo.setText("没拿到视频，改用备用铃声");
+            tvInfo.setText(title.isEmpty() ? "没拿到视频，改用备用铃声" : title);
             startFallback();
         } else {
             tvInfo.setText(title);
@@ -194,9 +194,17 @@ public class PlayerActivity extends Activity {
             return;
         }
         String js = "(function(){try{"
+                // 可跳过的广告一出现就点掉（等于你自己点"跳过"，广告本身照常播）
+                + "var s=document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button-modern,"
+                + ".ytp-ad-skip-button');"
+                + "if(s){try{s.click();}catch(e){}}"
                 + "var v=document.querySelector('video');"
                 + "if(!v){return 'N';}"
                 + "try{v.muted=false;v.volume=1;}catch(e){}"
+                // 维持倍速：播放器换清晰度/跳转会把速率重置，所以每次都补一下
+                + "try{if(v.playbackRate!==" + PLAYBACK_RATE + "){v.playbackRate=" + PLAYBACK_RATE + ";}}catch(e){}"
+                // 播完了就从头再来，保证一直响到自动停止
+                + "if(v.ended){try{v.currentTime=0;v.play();}catch(e){}}"
                 + "if(v.paused){try{v.play();}catch(e){}}"
                 + "return v.paused?'P':'Y';"
                 + "}catch(e){return 'E';}})()";
@@ -216,10 +224,9 @@ public class PlayerActivity extends Activity {
         }
         playing = true;
         handler.removeCallbacks(attemptTimer);
-        handler.removeCallbacks(poller);
         handler.removeCallbacks(fallbackTimer);
         stopFallback();
-        tvInfo.setText(title);
+        tvInfo.setText(title + " · " + PLAYBACK_RATE + "x");
     }
 
     private void raiseVolume() {

@@ -27,9 +27,14 @@ public class WakeService extends Service {
     private static final int MAX_ATTEMPTS = 9;
     private static final long RETRY_GAP_MS = 8000L;
 
+    /** 时效门槛：只播这 12 小时内发布的视频，更旧的就不播了（改响备用铃声）。 */
+    static final long MAX_AGE_MS = 12L * 60L * 60L * 1000L;
+
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private volatile boolean started;
+    /** 手动「立即测试」时为 true，跳过 12 小时时效限制，方便验证播放。 */
+    private boolean force;
 
     @Override
     public void onCreate() {
@@ -60,6 +65,9 @@ public class WakeService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null) {
+            force = intent.getBooleanExtra("force", false);
+        }
         if (!started) {
             started = true;
             new Thread(this::runJob, "ytalarm-job").start();
@@ -87,25 +95,37 @@ public class WakeService extends Service {
                 }
             }
 
+            String reason = null;
             if (video != null) {
                 Prefs.setLast(this, video.id, video.title);
                 Log.i(TAG, "latest video: " + video.id + " / " + video.title);
+
+                long age = video.ageMillis();
+                if (!force && age >= 0 && age > MAX_AGE_MS) {
+                    long hours = age / (60L * 60L * 1000L);
+                    reason = "主播 12 小时内没更新（最近一条是 " + hours + " 小时前），改用备用铃声";
+                    Log.i(TAG, "video too old: " + hours + "h");
+                    video = null;
+                }
             } else {
+                reason = "网络未就绪，已用备用铃声";
                 Log.w(TAG, "no video, will fall back to alarm ringtone");
             }
 
-            launchPlayer(video);
+            launchPlayer(video, reason);
         } catch (Throwable t) {
             Log.e(TAG, "runJob failed", t);
-            launchPlayer(null);
+            launchPlayer(null, "出错，已用备用铃声");
         } finally {
             new Handler(Looper.getMainLooper()).postDelayed(this::stopSelf, 8000L);
         }
     }
 
-    private void launchPlayer(Rss.Video video) {
+    private void launchPlayer(Rss.Video video, String reason) {
         String vid = video == null ? "" : video.id;
-        String title = video == null ? "网络未就绪，已用备用铃声" : video.title;
+        String title = video == null
+                ? (reason == null ? "网络未就绪，已用备用铃声" : reason)
+                : video.title;
 
         Intent i = new Intent(this, PlayerActivity.class)
                 .putExtra("videoId", vid)

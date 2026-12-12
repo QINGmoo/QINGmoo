@@ -1,5 +1,9 @@
 package com.ytalarm.app;
 
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.TimeZone;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -13,11 +17,18 @@ final class Rss {
         final String id;
         final String title;
         final String published;
+        /** 发布时间（毫秒时间戳），解析失败为 0 */
+        final long publishedMillis;
 
-        Video(String id, String title, String published) {
+        Video(String id, String title, String published, long publishedMillis) {
             this.id = id;
             this.title = title;
             this.published = published;
+            this.publishedMillis = publishedMillis;
+        }
+
+        long ageMillis() {
+            return publishedMillis <= 0 ? -1L : System.currentTimeMillis() - publishedMillis;
         }
     }
 
@@ -25,6 +36,12 @@ final class Rss {
     private static final Pattern VIDEO_ID = Pattern.compile("<yt:videoId>([^<]+)</yt:videoId>");
     private static final Pattern TITLE = Pattern.compile("<title>([^<]*)</title>");
     private static final Pattern PUBLISHED = Pattern.compile("<published>([^<]*)</published>");
+
+    private static final String[] TIME_PATTERNS = {
+            "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss"
+    };
 
     private Rss() {
     }
@@ -69,11 +86,32 @@ final class Rss {
             String pub = "";
             Matcher pm = PUBLISHED.matcher(block);
             if (pm.find()) {
-                pub = pm.group(1);
+                pub = pm.group(1).trim();
             }
-            return new Video(id, title, pub);
+            return new Video(id, title, pub, parseTime(pub));
         }
         return null;
+    }
+
+    /** 解析 ISO8601（YouTube 用 +00:00 形式，也兼容 Z 结尾）。 */
+    static long parseTime(String s) {
+        if (s == null || s.isEmpty()) {
+            return 0L;
+        }
+        for (String p : TIME_PATTERNS) {
+            try {
+                SimpleDateFormat f = new SimpleDateFormat(p, Locale.US);
+                f.setTimeZone(TimeZone.getTimeZone("UTC"));
+                f.setLenient(false);
+                Date d = f.parse(s);
+                if (d != null) {
+                    return d.getTime();
+                }
+            } catch (Throwable ignored) {
+                // 换下一种格式
+            }
+        }
+        return 0L;
     }
 
     private static String unescape(String s) {
