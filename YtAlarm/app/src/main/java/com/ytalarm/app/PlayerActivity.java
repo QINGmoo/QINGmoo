@@ -11,32 +11,84 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.WindowManager;
-import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.TextView;
 
+import java.util.HashMap;
+import java.util.Map;
+
 /**
  * 盖在锁屏上的播放界面。
- * 用 WebView 直接加载 YouTube 嵌入播放器：不需要 YouTube App，也不需要 GMS，
- * 华为机型同样可用。视频拉不起来时自动退回系统闹钟铃声。
+ *
+ * 关键点（2025 年 YouTube 新策略）：嵌入页面请求时必须带一个**非 youtube.com 的 Referer**，
+ * 否则无论视频是否允许嵌入，都会报 Error 152-4。所以这里不用 iframe、不用 data: URL，
+ * 而是直接把 embed 页当顶层页面加载，并显式指定 Referer。
+ *
+ * 同时设置一个真实的 Chrome UA —— 默认 WebView UA 带 "; wv" 标记，容易被判定为机器人。
  */
 public class PlayerActivity extends Activity {
 
+    private static final long POLL_MS = 1500L;
     private static final long FALLBACK_DELAY_MS = 20_000L;
+    private static final long ATTEMPT_TIMEOUT_MS = 10_000L;
     private static final long AUTO_STOP_MS = 20 * 60 * 1000L;
+    private static final int MAX_ATTEMPT = 2;
+
+    private static final String UA =
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+
+    private static final String REFERER = "https://com.ytalarm.app/";
 
     private WebView web;
     private TextView tvInfo;
     private Ringtone fallback;
     private boolean playing;
+    private String videoId = "";
     private String title = "";
+    private int attempt = -1;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private Runnable fallbackTask;
-    private Runnable loopTask;
+
+    /** 每 1.5 秒探一次 <video>：顺便强制取消静音、把音量拉满、卡住就点播放。 */
+    private final Runnable poller = new Runnable() {
+        @Override
+        public void run() {
+            if (playing) {
+                return;
+            }
+            probe();
+            handler.postDelayed(this, POLL_MS);
+        }
+    };
+
+    /** 一种播放方式 10 秒没起来就换下一种。 */
+    private final Runnable attemptTimer = new Runnable() {
+        @Override
+        public void run() {
+            if (playing) {
+                return;
+            }
+            if (attempt < MAX_ATTEMPT) {
+                startAttempt(attempt + 1);
+            } else {
+                startFallback();
+            }
+        }
+    };
+
+    /** 20 秒兜底：不管视频行不行，先响起来。 */
+    private final Runnable fallbackTimer = new Runnable() {
+        @Override
+        public void run() {
+            if (!playing) {
+                startFallback();
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -57,69 +109,117 @@ public class PlayerActivity extends Activity {
         web = findViewById(R.id.web);
         tvInfo = findViewById(R.id.tvInfo);
 
-        String videoId = getIntent().getStringExtra("videoId");
+        String vid = getIntent().getStringExtra("videoId");
+        videoId = vid == null ? "" : vid;
         String t = getIntent().getStringExtra("title");
         title = t == null ? "" : t;
-        tvInfo.setText(title);
-
-        raiseVolume();
-        setupWebView(videoId);
 
         findViewById(R.id.btnStop).setOnClickListener(v -> finish());
         findViewById(R.id.btnVolume).setOnClickListener(v -> raiseVolume());
 
-        fallbackTask = this::startFallback;
-        handler.postDelayed(fallbackTask, FALLBACK_DELAY_MS);
+        raiseVolume();
+        setupWebView();
+
+        if (videoId.isEmpty()) {
+            tvInfo.setText("没拿到视频，改用备用铃声");
+            startFallback();
+        } else {
+            tvInfo.setText(title);
+            startAttempt(0);
+            handler.postDelayed(poller, POLL_MS);
+            handler.postDelayed(fallbackTimer, FALLBACK_DELAY_MS);
+        }
         handler.postDelayed(this::finish, AUTO_STOP_MS);
     }
 
-    private void setupWebView(String videoId) {
+    private void setupWebView() {
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
+        s.setUserAgentString(UA);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
         s.setAllowFileAccess(false);
+        s.setJavaScriptCanOpenWindowsAutomatically(false);
         if (Build.VERSION.SDK_INT >= 21) {
             s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         }
         web.setBackgroundColor(0xFF000000);
         web.setWebViewClient(new WebViewClient());
         web.setWebChromeClient(new WebChromeClient());
-        web.addJavascriptInterface(new Bridge(), "AndroidBridge");
-        web.loadDataWithBaseURL("https://www.youtube.com", buildHtml(videoId),
-                "text/html", "UTF-8", null);
     }
 
-    private String buildHtml(String videoId) {
-        if (videoId == null || videoId.isEmpty()) {
-            return "<!doctype html><html><head><meta name='viewport' "
-                    + "content='width=device-width,initial-scale=1'></head>"
-                    + "<body style='background:#000;color:#fff;font-family:sans-serif;padding:24px'>"
-                    + "<h2>网络未就绪</h2><p>没能拿到最新视频，正在用备用闹钟铃声叫你。</p>"
-                    + "<p>起床后检查一下 Clash 的“始终开启的 VPN”是否还在工作。</p>"
-                    + "</body></html>";
+    /**
+     * 依次尝试三种播放方式，任何一种成功就停：
+     *   0 = embed + 应用域名 Referer（按 yt-dlp 的结论，这是最有效的一种）
+     *   1 = 移动版观看页（完全绕开 embed 限制）
+     *   2 = embed + google.com Referer（最后备用）
+     */
+    private void startAttempt(int i) {
+        if (playing || videoId.isEmpty()) {
+            return;
         }
-        return "<!doctype html><html><head>"
-                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                + "<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}"
-                + "#p{width:100%;height:100%}</style></head><body><div id='p'></div>"
-                + "<script src='https://www.youtube.com/iframe_api'></script>"
-                + "<script>"
-                + "var player;"
-                + "function sends(s){try{AndroidBridge.onState(s)}catch(e){}}"
-                + "function onYouTubeIframeAPIReady(){player=new YT.Player('p',{videoId:'" + videoId + "',"
-                + "playerVars:{autoplay:1,playsinline:1,controls:1,rel:0,modestbranding:1},"
-                + "events:{"
-                + "onReady:function(e){try{e.target.unMute();e.target.setVolume(100);e.target.playVideo();}catch(x){}sends(5);},"
-                + "onStateChange:function(e){sends(e.data);"
-                + "if(e.data===0){try{player.seekTo(0);player.playVideo();}catch(x){}}},"
-                + "onError:function(e){sends(-100);}}"
-                + "});"
-                + "setInterval(function(){try{if(player&&player.getPlayerState)sends(player.getPlayerState())}catch(x){}},3000);"
-                + "}"
-                + "</script></body></html>";
+        attempt = i;
+        String url;
+        String referer;
+        switch (i) {
+            case 1:
+                url = "https://m.youtube.com/watch?v=" + videoId + "&autoplay=1";
+                referer = REFERER;
+                break;
+            case 2:
+                url = "https://www.youtube.com/embed/" + videoId
+                        + "?autoplay=1&playsinline=1&rel=0";
+                referer = "https://www.google.com/";
+                break;
+            default:
+                url = "https://www.youtube.com/embed/" + videoId
+                        + "?autoplay=1&playsinline=1&rel=0&modestbranding=1";
+                referer = REFERER;
+                break;
+        }
+
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Referer", referer);
+        tvInfo.setText("正在播放（方式 " + (i + 1) + "）· " + title);
+        web.loadUrl(url, headers);
+
+        handler.removeCallbacks(attemptTimer);
+        handler.postDelayed(attemptTimer, ATTEMPT_TIMEOUT_MS);
+    }
+
+    private void probe() {
+        if (web == null) {
+            return;
+        }
+        String js = "(function(){try{"
+                + "var v=document.querySelector('video');"
+                + "if(!v){return 'N';}"
+                + "try{v.muted=false;v.volume=1;}catch(e){}"
+                + "if(v.paused){try{v.play();}catch(e){}}"
+                + "return v.paused?'P':'Y';"
+                + "}catch(e){return 'E';}})()";
+        try {
+            web.evaluateJavascript(js, value -> {
+                if (value != null && value.contains("Y")) {
+                    onPlaying();
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void onPlaying() {
+        if (playing) {
+            return;
+        }
+        playing = true;
+        handler.removeCallbacks(attemptTimer);
+        handler.removeCallbacks(poller);
+        handler.removeCallbacks(fallbackTimer);
+        stopFallback();
+        tvInfo.setText(title);
     }
 
     private void raiseVolume() {
@@ -133,19 +233,6 @@ public class PlayerActivity extends Activity {
             am.setStreamVolume(AudioManager.STREAM_ALARM,
                     am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0);
         } catch (Throwable ignored) {
-        }
-    }
-
-    private void onPlayerState(final int state) {
-        if (state == 1) {
-            playing = true;
-            if (fallbackTask != null) {
-                handler.removeCallbacks(fallbackTask);
-            }
-            stopFallback();
-            tvInfo.setText(title);
-        } else if (state == -100 && !playing) {
-            startFallback();
         }
     }
 
@@ -173,46 +260,17 @@ public class PlayerActivity extends Activity {
             }
             fallback.play();
             tvInfo.setText("备用铃声 · " + title);
-
-            if (Build.VERSION.SDK_INT < 28) {
-                loopTask = new Runnable() {
-                    @Override
-                    public void run() {
-                        if (!playing && fallback != null) {
-                            try {
-                                if (!fallback.isPlaying()) {
-                                    fallback.play();
-                                }
-                            } catch (Throwable ignored) {
-                            }
-                            handler.postDelayed(this, 5000L);
-                        }
-                    }
-                };
-                handler.postDelayed(loopTask, 5000L);
-            }
         } catch (Throwable ignored) {
         }
     }
 
     private void stopFallback() {
-        if (loopTask != null) {
-            handler.removeCallbacks(loopTask);
-            loopTask = null;
-        }
         if (fallback != null) {
             try {
                 fallback.stop();
             } catch (Throwable ignored) {
             }
             fallback = null;
-        }
-    }
-
-    public class Bridge {
-        @JavascriptInterface
-        public void onState(final int state) {
-            runOnUiThread(() -> onPlayerState(state));
         }
     }
 
